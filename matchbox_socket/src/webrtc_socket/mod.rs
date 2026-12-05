@@ -1,3 +1,7 @@
+//! The webrtc_socket module provides a unified API for dealing with WebRtc on both native and wasm
+//! builds. This common API only implements behaviors needed by the rest of matchbox_socket: it is
+//! not a general WebRtc abstraction.
+
 pub mod error;
 mod messages;
 mod signal_peer;
@@ -8,7 +12,11 @@ use crate::{Error, webrtc_socket::signal_peer::SignalPeer};
 use async_trait::async_trait;
 use bytes::Bytes;
 use cfg_if::cfg_if;
-use futures::{Future, FutureExt, StreamExt, future::Either, stream::FuturesUnordered};
+use futures::{
+    Future, FutureExt, StreamExt,
+    future::Either,
+    stream::{FusedStream, FuturesUnordered},
+};
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use futures_timer::Delay;
 use futures_util::select;
@@ -17,9 +25,10 @@ use matchbox_protocol::PeerId;
 pub use messages::*;
 pub(crate) use socket::MessageLoopChannels;
 pub use socket::{
-    ChannelConfig, PeerState, RtcIceServerConfig, WebRtcChannel, WebRtcSocket, WebRtcSocketBuilder,
+    CandidatePair, CandidateType, ChannelConfig, PeerState, RtcIceServerConfig, WebRtcChannel,
+    WebRtcSocket, WebRtcSocketBuilder,
 };
-use std::{collections::HashMap, pin::Pin, sync::Arc, time::Duration};
+use std::{collections::HashMap, pin::Pin, time::Duration};
 
 cfg_if! {
     if #[cfg(target_arch = "wasm32")] {
@@ -84,14 +93,10 @@ pub trait Signaller: Sync + Send + 'static {
 }
 
 async fn signaling_loop(
-    builder: Arc<dyn SignallerBuilder>,
-    attempts: Option<u16>,
-    room_url: String,
+    mut signaller: Box<dyn Signaller>,
     mut requests_receiver: futures_channel::mpsc::UnboundedReceiver<PeerRequest>,
     events_sender: futures_channel::mpsc::UnboundedSender<PeerEvent>,
 ) -> Result<(), SignalingError> {
-    let mut signaller = builder.new_signaller(attempts, room_url).await?;
-
     loop {
         select! {
             request = requests_receiver.next().fuse() => {
@@ -148,23 +153,31 @@ trait Messenger {
     type DataChannel: PeerDataSender;
     type HandshakeMeta: Send;
 
+    /// Fails with the peer's id when the connection fails before the data channels open
     async fn offer_handshake(
         signal_peer: SignalPeer,
         mut peer_signal_rx: UnboundedReceiver<PeerSignal>,
         messages_from_peers_tx: Vec<UnboundedSender<(PeerId, Packet)>>,
         ice_server_config: &RtcIceServerConfig,
         channel_configs: &[ChannelConfig],
-    ) -> HandshakeResult<Self::DataChannel, Self::HandshakeMeta>;
+    ) -> Result<HandshakeResult<Self::DataChannel, Self::HandshakeMeta>, PeerId>;
 
+    /// Fails with the peer's id when the connection fails before the data channels open
     async fn accept_handshake(
         signal_peer: SignalPeer,
         peer_signal_rx: UnboundedReceiver<PeerSignal>,
         messages_from_peers_tx: Vec<UnboundedSender<(PeerId, Packet)>>,
         ice_server_config: &RtcIceServerConfig,
         channel_configs: &[ChannelConfig],
-    ) -> HandshakeResult<Self::DataChannel, Self::HandshakeMeta>;
+    ) -> Result<HandshakeResult<Self::DataChannel, Self::HandshakeMeta>, PeerId>;
 
-    async fn peer_loop(peer_uuid: PeerId, handshake_meta: Self::HandshakeMeta) -> PeerId;
+    /// Runs the connection to a peer until it ends, reporting the candidate pair it uses on
+    /// `candidate_pair_tx` whenever it changes
+    async fn peer_loop(
+        peer_uuid: PeerId,
+        handshake_meta: Self::HandshakeMeta,
+        candidate_pair_tx: UnboundedSender<(PeerId, CandidatePair)>,
+    ) -> PeerId;
 }
 
 async fn message_loop<M: Messenger>(
@@ -180,6 +193,7 @@ async fn message_loop<M: Messenger>(
         mut peer_messages_out_rx,
         messages_from_peers_tx,
         peer_state_tx,
+        candidate_pair_tx,
     } = channels;
 
     let mut handshakes = FuturesUnordered::new();
@@ -207,8 +221,12 @@ async fn message_loop<M: Messenger>(
         select! {
             _  = &mut timeout => {
                 if requests_sender.unbounded_send(PeerRequest::KeepAlive).is_err() {
-                    // socket dropped
-                    break Ok(());
+                    // The signaling loop is gone; keep-alives exist to keep
+                    // the signaling websocket alive, so there is nothing
+                    // left to send them to. Existing peer connections are
+                    // unaffected. Do not break: the socket stays alive on
+                    // its data channels.
+                    debug!("cannot send keep-alive: signaling connection is gone");
                 }
                 if let Some(interval) = keep_alive_interval {
                     timeout = Either::Left(Delay::new(interval)).fuse();
@@ -217,51 +235,89 @@ async fn message_loop<M: Messenger>(
                 }
             }
 
-            message = events_receiver.next().fuse() => {
-                if let Some(event) = message {
-                    debug!("{event:?}");
-                    match event {
-                        PeerEvent::IdAssigned(peer_uuid) => {
-                            if id_tx.take().expect("already sent peer id").send(peer_uuid.to_owned()).is_err() {
-                                // Socket receiver was dropped, exit cleanly.
-                                break Ok(());
-                            };
-                        },
-                        PeerEvent::NewPeer(peer_uuid) => {
-                            let (signal_tx, signal_rx) = futures_channel::mpsc::unbounded();
-                            handshake_signals.insert(peer_uuid, signal_tx);
-                            let signal_peer = SignalPeer::new(peer_uuid, requests_sender.clone());
-                            handshakes.push(M::offer_handshake(signal_peer, signal_rx, messages_from_peers_tx.clone(), ice_server_config, channel_configs))
-                        },
-                        PeerEvent::PeerLeft(peer_uuid) => {
-                            if peer_state_tx.unbounded_send((peer_uuid, PeerState::Disconnected)).is_err() {
-                                // socket dropped, exit cleanly
-                                break Ok(());
-                            }
-                        },
-                        PeerEvent::Signal { sender, data } => {
-                            let signal_tx = handshake_signals.entry(sender).or_insert_with(|| {
-                                let (from_peer_tx, peer_signal_rx) = futures_channel::mpsc::unbounded();
-                                let signal_peer = SignalPeer::new(sender, requests_sender.clone());
-                                handshakes.push(M::accept_handshake(signal_peer, peer_signal_rx, messages_from_peers_tx.clone(), ice_server_config, channel_configs));
-                                from_peer_tx
-                            });
+            event = events_receiver.next() => {
+                match event {
+                    Some(event) => {
+                        debug!("{event:?}");
+                        match event {
+                            PeerEvent::IdAssigned(peer_uuid) => {
+                                if id_tx.take().expect("already sent peer id").send(peer_uuid.to_owned()).is_err() {
+                                    // Socket receiver was dropped, exit cleanly.
+                                    break Ok(());
+                                };
+                            },
+                            PeerEvent::NewPeer(peer_uuid) => {
+                                let (signal_tx, signal_rx) = futures_channel::mpsc::unbounded();
+                                handshake_signals.insert(peer_uuid, signal_tx);
+                                let signal_peer = SignalPeer::new(peer_uuid, requests_sender.clone());
+                                handshakes.push(M::offer_handshake(signal_peer, signal_rx, messages_from_peers_tx.clone(), ice_server_config, channel_configs))
+                            },
+                            PeerEvent::PeerLeft(peer_uuid) => {
+                                if peer_state_tx.unbounded_send((peer_uuid, PeerState::Disconnected)).is_err() {
+                                    // socket dropped, exit cleanly
+                                    break Ok(());
+                                }
+                            },
+                            PeerEvent::Signal { sender, data } => {
+                                let signal_tx = handshake_signals.entry(sender).or_insert_with(|| {
+                                    let (from_peer_tx, peer_signal_rx) = futures_channel::mpsc::unbounded();
+                                    let signal_peer = SignalPeer::new(sender, requests_sender.clone());
+                                    handshakes.push(M::accept_handshake(signal_peer, peer_signal_rx, messages_from_peers_tx.clone(), ice_server_config, channel_configs));
+                                    from_peer_tx
+                                });
 
-                            if signal_tx.unbounded_send(data).is_err() {
-                                warn!("ignoring signal from peer {sender} because the handshake has already finished");
-                            }
-                        },
+                                if signal_tx.unbounded_send(data).is_err() {
+                                    warn!("ignoring signal from peer {sender} because the handshake has already finished");
+                                }
+                            },
+                        }
+                    }
+                    None => {
+                        // The signaling loop ended (server restart, lost
+                        // websocket, ...). This is not fatal while peers are
+                        // connected: their connections live entirely on the
+                        // data channels and keep working; only new handshakes
+                        // are impossible until the application rebuilds the
+                        // socket. `signaling_events` has become terminated,
+                        // so this arm is disabled from here on.
+                        //
+                        // With no peer connected, though, there is nothing
+                        // left to keep alive, and a socket that can never
+                        // gain a peer must end, so that the application
+                        // learns the signaling server is gone (e.g. a player
+                        // waiting for a match) instead of waiting forever.
+                        if peer_loops.is_empty() {
+                            break Err(SignalingError::StreamExhausted);
+                        }
+                        warn!(
+                            "signaling connection lost; keeping existing peer \
+                            connections, but no new peers can join until the \
+                            socket is rebuilt"
+                        );
                     }
                 }
             }
 
             handshake_result = handshakes.select_next_some() => {
+                let handshake_result = match handshake_result {
+                    Ok(handshake_result) => handshake_result,
+                    Err(peer_uuid) => {
+                        // The signal sender stays in handshake_signals, like after a successful
+                        // handshake, so a late signal is dropped instead of starting a new one
+                        warn!("handshake with peer {peer_uuid} failed");
+                        if peer_state_tx.unbounded_send((peer_uuid, PeerState::Disconnected)).is_err() {
+                            // socket dropped, exit cleanly
+                            break Ok(());
+                        }
+                        continue;
+                    }
+                };
                 data_channels.insert(handshake_result.peer_id, handshake_result.data_channels);
                 if peer_state_tx.unbounded_send((handshake_result.peer_id, PeerState::Connected)).is_err() {
                     // sending can only fail on socket drop, in which case connected_peers is unavailable, ignore
                     break Ok(());
                 }
-                peer_loops.push(M::peer_loop(handshake_result.peer_id, handshake_result.metadata));
+                peer_loops.push(M::peer_loop(handshake_result.peer_id, handshake_result.metadata, candidate_pair_tx.clone()));
             }
 
             peer_uuid = peer_loops.select_next_some() => {
@@ -270,15 +326,25 @@ async fn message_loop<M: Messenger>(
                     // sending can only fail on socket drop, in which case connected_peers is unavailable, ignore
                     break Ok(());
                 }
+                if events_receiver.is_terminated() && peer_loops.is_empty() {
+                    // The last peer is gone and, without signaling, no new
+                    // one can join: end the socket (see the `None` arm above).
+                    break Err(SignalingError::StreamExhausted);
+                }
             }
 
             message = next_peer_message_out => {
                 match message {
                     Some((channel_index, Some((peer, packet)))) => {
-                        let data_channel = data_channels
-                            .get_mut(&peer)
-                            .expect("couldn't find data channel for peer")
-                            .get_mut(channel_index).unwrap_or_else(|| panic!("couldn't find data channel with index {channel_index}"));
+                        // The app may send to a peer this socket never connected to,
+                        // e.g. a stale id from before the socket was rebuilt.
+                        let Some(peer_channels) = data_channels.get_mut(&peer) else {
+                            warn!("dropping packet for unknown peer {peer}");
+                            continue;
+                        };
+                        let data_channel = peer_channels
+                            .get_mut(channel_index)
+                            .unwrap_or_else(|| panic!("couldn't find data channel with index {channel_index}"));
                         if let Err(e) = data_channel.send(packet) {
                             // Peer we're sending to closed their end of the connection.
                             // We anticipate the PeerLeft event soon, but we sent a message before it came.

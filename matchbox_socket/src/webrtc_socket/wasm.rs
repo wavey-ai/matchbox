@@ -3,16 +3,25 @@ use super::{
     error::JsErrorExt,
     messages::{PeerEvent, PeerRequest},
 };
-use crate::webrtc_socket::{
-    ChannelConfig, Messenger, Packet, RtcIceServerConfig, Signaller, error::SignalingError,
-    messages::PeerSignal, signal_peer::SignalPeer, socket::create_data_channels_ready_fut,
+use crate::{
+    CandidatePair, CandidateType,
+    webrtc_socket::{
+        ChannelConfig, Messenger, Packet, RtcIceServerConfig, Signaller,
+        error::SignalingError,
+        messages::PeerSignal,
+        signal_peer::SignalPeer,
+        socket::{
+            SignaledCandidates, create_data_channels_ready_fut, record_signaled_candidate,
+            signaled_type,
+        },
+    },
 };
 use async_trait::async_trait;
-use futures::{Future, SinkExt, StreamExt};
+use futures::{Future, FutureExt, SinkExt, StreamExt};
 use futures_channel::mpsc::{Receiver, UnboundedReceiver, UnboundedSender};
 use futures_timer::Delay;
 use futures_util::select;
-use js_sys::{Function, Reflect};
+use js_sys::{Function, Map, Reflect};
 use log::{debug, error, info, trace, warn};
 use matchbox_protocol::PeerId;
 use serde::Serialize;
@@ -22,7 +31,7 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{
     Event, MessageEvent, RtcConfiguration, RtcDataChannel, RtcDataChannelInit, RtcDataChannelType,
     RtcIceCandidateInit, RtcIceGatheringState, RtcIceTransportPolicy, RtcPeerConnection,
-    RtcPeerConnectionIceEvent, RtcSdpType, RtcSessionDescriptionInit,
+    RtcPeerConnectionIceEvent, RtcPeerConnectionState, RtcSdpType, RtcSessionDescriptionInit,
 };
 use ws_stream_wasm::{WsMessage, WsMeta, WsStream};
 
@@ -107,7 +116,14 @@ pub(crate) struct WasmMessenger;
 #[async_trait(?Send)]
 impl Messenger for WasmMessenger {
     type DataChannel = RtcDataChannel;
-    type HandshakeMeta = Receiver<()>;
+    /// The disconnect signal, the connection for its stats, the candidates the peer signaled and
+    /// the signals still to come
+    type HandshakeMeta = (
+        Receiver<()>,
+        RtcPeerConnection,
+        SignaledCandidates,
+        UnboundedReceiver<PeerSignal>,
+    );
 
     async fn offer_handshake(
         signal_peer: SignalPeer,
@@ -115,7 +131,7 @@ impl Messenger for WasmMessenger {
         messages_from_peers_tx: Vec<UnboundedSender<(PeerId, Packet)>>,
         ice_server_config: &RtcIceServerConfig,
         channel_configs: &[ChannelConfig],
-    ) -> HandshakeResult<Self::DataChannel, Self::HandshakeMeta> {
+    ) -> Result<HandshakeResult<Self::DataChannel, Self::HandshakeMeta>, PeerId> {
         debug!("making offer");
 
         let conn = create_rtc_peer_connection(ice_server_config);
@@ -123,7 +139,8 @@ impl Messenger for WasmMessenger {
         let (data_channel_ready_txs, data_channels_ready_fut) =
             create_data_channels_ready_fut(channel_configs);
 
-        let (peer_disconnected_tx, peer_disconnected_rx) = futures_channel::mpsc::channel(1);
+        let (peer_disconnected_tx, mut peer_disconnected_rx) = futures_channel::mpsc::channel(1);
+        notify_on_connection_failure(&conn, peer_disconnected_tx.clone());
 
         let data_channels = create_data_channels(
             conn.clone(),
@@ -189,20 +206,26 @@ impl Messenger for WasmMessenger {
             .efix()
             .unwrap();
 
-        complete_handshake(
+        let signaled = SignaledCandidates::default();
+        let Some(peer_signal_rx) = complete_handshake(
             signal_peer.clone(),
-            conn,
+            conn.clone(),
             received_candidates,
             data_channels_ready_fut,
             peer_signal_rx,
+            &mut peer_disconnected_rx,
+            signaled.clone(),
         )
-        .await;
+        .await
+        else {
+            return Err(signal_peer.id);
+        };
 
-        HandshakeResult {
+        Ok(HandshakeResult {
             peer_id: signal_peer.id,
             data_channels,
-            metadata: peer_disconnected_rx,
-        }
+            metadata: (peer_disconnected_rx, conn, signaled, peer_signal_rx),
+        })
     }
 
     async fn accept_handshake(
@@ -211,7 +234,7 @@ impl Messenger for WasmMessenger {
         messages_from_peers_tx: Vec<UnboundedSender<(PeerId, Packet)>>,
         ice_server_config: &RtcIceServerConfig,
         channel_configs: &[ChannelConfig],
-    ) -> HandshakeResult<Self::DataChannel, Self::HandshakeMeta> {
+    ) -> Result<HandshakeResult<Self::DataChannel, Self::HandshakeMeta>, PeerId> {
         debug!("handshake_accept");
 
         let conn = create_rtc_peer_connection(ice_server_config);
@@ -219,7 +242,8 @@ impl Messenger for WasmMessenger {
         let (data_channel_ready_txs, data_channels_ready_fut) =
             create_data_channels_ready_fut(channel_configs);
 
-        let (peer_disconnected_tx, peer_disconnected_rx) = futures_channel::mpsc::channel(1);
+        let (peer_disconnected_tx, mut peer_disconnected_rx) = futures_channel::mpsc::channel(1);
+        notify_on_connection_failure(&conn, peer_disconnected_tx.clone());
 
         let data_channels = create_data_channels(
             conn.clone(),
@@ -294,27 +318,152 @@ impl Messenger for WasmMessenger {
         let answer = PeerSignal::Answer(conn.local_description().unwrap().sdp());
         signal_peer.send(answer);
 
-        complete_handshake(
+        let signaled = SignaledCandidates::default();
+        let Some(peer_signal_rx) = complete_handshake(
             signal_peer.clone(),
-            conn,
+            conn.clone(),
             received_candidates,
             data_channels_ready_fut,
             peer_signal_rx,
+            &mut peer_disconnected_rx,
+            signaled.clone(),
         )
-        .await;
+        .await
+        else {
+            return Err(signal_peer.id);
+        };
 
-        HandshakeResult {
+        Ok(HandshakeResult {
             peer_id: signal_peer.id,
             data_channels,
-            metadata: peer_disconnected_rx,
+            metadata: (peer_disconnected_rx, conn, signaled, peer_signal_rx),
+        })
+    }
+
+    async fn peer_loop(
+        peer_uuid: PeerId,
+        handshake_meta: Self::HandshakeMeta,
+        candidate_pair_tx: UnboundedSender<(PeerId, CandidatePair)>,
+    ) -> PeerId {
+        let (mut peer_loop_finished_rx, conn, signaled, mut peer_signal_rx) = handshake_meta;
+        let mut candidate_pairs = Box::pin(
+            report_candidate_pairs(&conn, peer_uuid, candidate_pair_tx, signaled.clone()).fuse(),
+        );
+        loop {
+            select! {
+                _ = peer_loop_finished_rx.next() => break,
+                _ = candidate_pairs => break,
+                // Candidates keep trickling in after the channels opened
+                signal = peer_signal_rx.next() => {
+                    if let Some(PeerSignal::IceCandidate(candidate)) = signal {
+                        try_add_rtc_ice_candidate(&conn, &signaled, &candidate).await;
+                    }
+                }
+            }
+        }
+        // Like native's ConnectionGuard: without a close the browser keeps the connection, and
+        // the remote peer keeps seeing us until ICE times out
+        conn.set_onconnectionstatechange(None);
+        conn.close();
+        peer_uuid
+    }
+}
+
+/// Reports the candidate pair the connection uses, and again whenever it changes
+async fn report_candidate_pairs(
+    conn: &RtcPeerConnection,
+    peer: PeerId,
+    tx: UnboundedSender<(PeerId, CandidatePair)>,
+    signaled: SignaledCandidates,
+) {
+    let mut reported = None;
+    loop {
+        if let Some(pair) = selected_candidate_pair(conn, &signaled).await
+            && reported != Some(pair)
+        {
+            reported = Some(pair);
+            if tx.unbounded_send((peer, pair)).is_err() {
+                // socket dropped
+                return;
+            }
+        }
+        Delay::new(Duration::from_secs(1)).await;
+    }
+}
+
+/// Reads the selected candidate pair out of `getStats()`. Chrome names it on the transport
+/// stats, Firefox flags the pair itself.
+async fn selected_candidate_pair(
+    conn: &RtcPeerConnection,
+    signaled: &SignaledCandidates,
+) -> Option<CandidatePair> {
+    let report: Map = JsFuture::from(conn.get_stats())
+        .await
+        .ok()?
+        .unchecked_into();
+    let string = |stats: &JsValue, key: &str| Reflect::get(stats, &key.into()).ok()?.as_string();
+    let flag = |stats: &JsValue, key: &str| {
+        Reflect::get(stats, &key.into())
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    };
+
+    let mut selected_id = None;
+    let mut pairs = vec![];
+    let mut candidates = std::collections::HashMap::new();
+    for stats in report.values().into_iter().flatten() {
+        match string(&stats, "type").as_deref() {
+            Some("transport") => {
+                if let Some(id) = string(&stats, "selectedCandidatePairId") {
+                    selected_id = Some(id);
+                }
+            }
+            Some("candidate-pair") => pairs.push(stats),
+            Some("local-candidate") | Some("remote-candidate") => {
+                if let (Some(id), Some(typ)) =
+                    (string(&stats, "id"), string(&stats, "candidateType"))
+                {
+                    // Older stats call the address `ip`
+                    let address = string(&stats, "address").or_else(|| string(&stats, "ip"));
+                    let port = Reflect::get(&stats, &"port".into())
+                        .ok()
+                        .and_then(|port| port.as_f64())
+                        .map(|port| port as u16);
+                    candidates.insert(id, (typ, address, port));
+                }
+            }
+            _ => {}
         }
     }
 
-    async fn peer_loop(peer_uuid: PeerId, handshake_meta: Self::HandshakeMeta) -> PeerId {
-        let mut peer_loop_finished_rx = handshake_meta;
-        peer_loop_finished_rx.next().await;
-        peer_uuid
-    }
+    let pair = pairs.iter().find(|pair| match &selected_id {
+        Some(id) => string(pair, "id").as_deref() == Some(id),
+        None => {
+            flag(pair, "selected")
+                || (flag(pair, "nominated")
+                    && string(pair, "state").as_deref() == Some("succeeded"))
+        }
+    })?;
+    let candidate_type = |key: &str| {
+        let (typ, address, port) = candidates.get(&string(pair, key)?)?;
+        match typ.as_str() {
+            "host" => Some(CandidateType::Host),
+            "srflx" => Some(CandidateType::ServerReflexive),
+            "prflx" => match (address, port) {
+                (Some(address), Some(port)) => {
+                    signaled_type(signaled, address, *port).or(Some(CandidateType::PeerReflexive))
+                }
+                _ => Some(CandidateType::PeerReflexive),
+            },
+            "relay" => Some(CandidateType::Relay),
+            _ => None,
+        }
+    };
+    Some(CandidatePair {
+        local: candidate_type("localCandidateId")?,
+        remote: candidate_type("remoteCandidateId")?,
+    })
 }
 
 async fn complete_handshake(
@@ -323,7 +472,9 @@ async fn complete_handshake(
     received_candidates: Vec<String>,
     mut data_channels_ready_fut: Pin<Box<futures::future::Fuse<impl Future<Output = ()>>>>,
     mut peer_signal_rx: UnboundedReceiver<PeerSignal>,
-) {
+    peer_disconnected_rx: &mut Receiver<()>,
+    signaled: SignaledCandidates,
+) -> Option<UnboundedReceiver<PeerSignal>> {
     let onicecandidate: Box<dyn FnMut(RtcPeerConnectionIceEvent)> = Box::new(
         move |event: RtcPeerConnectionIceEvent| {
             let candidate_json = match event.candidate() {
@@ -351,24 +502,29 @@ async fn complete_handshake(
     // handle pending ICE candidates
     for candidate in received_candidates {
         debug!("adding ice candidate {candidate:?}");
-        try_add_rtc_ice_candidate(&conn, &candidate).await;
+        try_add_rtc_ice_candidate(&conn, &signaled, &candidate).await;
     }
 
     // select for data channels ready or ice candidates
     debug!("waiting for data channels to open");
-    loop {
+    let channels_ready = loop {
         select! {
             _ = data_channels_ready_fut => {
                 debug!("data channels ready");
-                break;
+                break true;
+            }
+            // The connection failed or a channel closed before all of them opened
+            _ = peer_disconnected_rx.next() => {
+                debug!("peer connection failed during handshake");
+                break false;
             }
             msg = peer_signal_rx.next() => {
                 if let Some(PeerSignal::IceCandidate(candidate)) = msg {
-                    try_add_rtc_ice_candidate(&conn, &candidate).await;
+                    try_add_rtc_ice_candidate(&conn, &signaled, &candidate).await;
                 }
             }
         };
-    }
+    };
 
     // stop listening for ICE candidates
     // TODO: we should support getting new ICE candidates even after connecting,
@@ -382,13 +538,25 @@ async fn complete_handshake(
     conn.set_onicecandidate(Some(onicecandidate.as_ref().unchecked_ref()));
     onicecandidate.forget();
 
+    if !channels_ready {
+        // No peer loop will close it, see `peer_loop`
+        conn.set_onconnectionstatechange(None);
+        conn.close();
+        return None;
+    }
+
     debug!(
         "handshake completed, ice gathering state: {:?}",
         conn.ice_gathering_state()
     );
+    Some(peer_signal_rx)
 }
 
-async fn try_add_rtc_ice_candidate(connection: &RtcPeerConnection, candidate_string: &str) {
+async fn try_add_rtc_ice_candidate(
+    connection: &RtcPeerConnection,
+    signaled: &SignaledCandidates,
+    candidate_string: &str,
+) {
     let parsed_candidate = match js_sys::JSON::parse(candidate_string) {
         Ok(c) => c,
         Err(err) => {
@@ -401,6 +569,12 @@ async fn try_add_rtc_ice_candidate(connection: &RtcPeerConnection, candidate_str
         debug!("Received null ice candidate, this means there are no further ice candidates");
         None
     } else {
+        if let Some(sdp) = Reflect::get(&parsed_candidate, &"candidate".into())
+            .ok()
+            .and_then(|sdp| sdp.as_string())
+        {
+            record_signaled_candidate(signaled, &sdp);
+        }
         let candidate = RtcIceCandidateInit::from(parsed_candidate);
         debug!("ice candidate received: {candidate:?}");
         Some(candidate)
@@ -422,15 +596,18 @@ fn create_rtc_peer_connection(ice_server_config: &RtcIceServerConfig) -> RtcPeer
     }
 
     let peer_config = RtcConfiguration::new();
-    let relay_only = ice_server_config.relay_only;
-    let ice_server_config = IceServerConfig {
-        urls: ice_server_config.urls.clone(),
-        username: ice_server_config.username.clone().unwrap_or_default(),
-        credential: ice_server_config.credential.clone().unwrap_or_default(),
+    // Browsers reject an ice server entry without urls
+    let ice_servers: Vec<IceServerConfig> = if ice_server_config.urls.is_empty() {
+        vec![]
+    } else {
+        vec![IceServerConfig {
+            urls: ice_server_config.urls.clone(),
+            username: ice_server_config.username.clone().unwrap_or_default(),
+            credential: ice_server_config.credential.clone().unwrap_or_default(),
+        }]
     };
-    let ice_server_config_list = [ice_server_config];
-    peer_config.set_ice_servers(&serde_wasm_bindgen::to_value(&ice_server_config_list).unwrap());
-    if relay_only {
+    peer_config.set_ice_servers(&serde_wasm_bindgen::to_value(&ice_servers).unwrap());
+    if ice_server_config.relay_only {
         peer_config.set_ice_transport_policy(RtcIceTransportPolicy::Relay);
     }
     let connection = RtcPeerConnection::new_with_configuration(&peer_config).unwrap();
@@ -475,6 +652,31 @@ async fn wait_for_ice_gathering_complete(conn: RtcPeerConnection) {
 
     conn.set_onicegatheringstatechange(None);
     debug!("Ice gathering completed");
+}
+
+/// Treats the peer connection failing like a data channel closing, so that a peer that vanishes
+/// without closing its channels is reported disconnected once ICE gives up on it. Same as native.
+fn notify_on_connection_failure(
+    connection: &RtcPeerConnection,
+    peer_disconnected_tx: futures_channel::mpsc::Sender<()>,
+) {
+    let conn = connection.clone();
+    let onconnectionstatechange: Box<dyn FnMut(JsValue)> = Box::new(move |_| {
+        let state = conn.connection_state();
+        debug!("peer connection state changed: {state:?}");
+        // Closed only follows our own close, which browsers don't report here, so it's Failed
+        // that matters
+        if matches!(
+            state,
+            RtcPeerConnectionState::Failed | RtcPeerConnectionState::Closed
+        ) {
+            // Full only when a disconnect is already pending, which is just as good
+            let _ = peer_disconnected_tx.clone().try_send(());
+        }
+    });
+    let onconnectionstatechange = Closure::wrap(onconnectionstatechange);
+    connection.set_onconnectionstatechange(Some(onconnectionstatechange.as_ref().unchecked_ref()));
+    onconnectionstatechange.forget();
 }
 
 fn create_data_channels(
@@ -539,9 +741,7 @@ fn create_data_channel(
                 let uarray = js_sys::Uint8Array::new(&arraybuf);
                 let body = uarray.to_vec();
 
-                if let Err(e) =
-                    incoming_tx.unbounded_send((peer_id, body.into_boxed_slice().into()))
-                {
+                if let Err(e) = incoming_tx.unbounded_send((peer_id, body.into())) {
                     // should only happen if the socket is dropped, or we are out of memory
                     warn!("failed to notify about data channel message: {e:?}");
                 }

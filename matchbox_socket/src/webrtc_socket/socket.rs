@@ -9,18 +9,23 @@ use crate::{
         message_loop, signaling_loop,
     },
 };
-use bytes::Bytes;
+
 use futures::{
-    AsyncRead, AsyncWrite, Future, FutureExt, Sink, SinkExt, Stream, StreamExt, TryStreamExt,
-    future::Fuse, select,
+    Future, FutureExt, Sink, Stream, StreamExt,
+    future::{Fuse, FusedFuture},
+    select,
 };
-use futures_channel::mpsc::{SendError, TrySendError, UnboundedReceiver, UnboundedSender};
-use log::{debug, error};
+use futures_channel::mpsc::{
+    SendError, TryRecvError, TrySendError, UnboundedReceiver, UnboundedSender,
+};
+use log::{debug, error, info, warn};
 use matchbox_protocol::PeerId;
-use std::{collections::HashMap, future::ready, pin::Pin, sync::Arc, task::Poll, time::Duration};
-use tokio_util::{
-    compat::TokioAsyncWriteCompatExt,
-    io::{CopyToBytes, SinkWriter},
+use std::{
+    collections::HashMap,
+    pin::Pin,
+    sync::{Arc, Mutex, PoisonError},
+    task::Poll,
+    time::Duration,
 };
 
 /// Configuration options for an ICE server connection.
@@ -205,6 +210,7 @@ impl WebRtcSocketBuilder {
         );
 
         let (peer_state_tx, peer_state_rx) = futures_channel::mpsc::unbounded();
+        let (candidate_pair_tx, candidate_pair_rx) = futures_channel::mpsc::unbounded();
 
         let mut peer_messages_out_rx = Vec::with_capacity(self.config.channels.len());
         let mut messages_from_peers_tx = Vec::with_capacity(self.config.channels.len());
@@ -220,6 +226,7 @@ impl WebRtcSocketBuilder {
                 config: *channel_config,
                 rx: messages_from_peers_rx_curr,
                 tx: peer_messages_out_tx_curr,
+                warned_closed: false,
             }));
         }
 
@@ -234,6 +241,7 @@ impl WebRtcSocketBuilder {
             self.config,
             peer_messages_out_rx,
             peer_state_tx,
+            candidate_pair_tx,
             messages_from_peers_tx,
         )
         // Transform the source into a user-error.
@@ -255,6 +263,8 @@ impl WebRtcSocketBuilder {
                 id_rx,
                 peer_state_rx,
                 peers: Default::default(),
+                candidate_pair_rx,
+                candidate_pairs: Default::default(),
                 channels,
             },
             Box::pin(socket_fut),
@@ -280,13 +290,93 @@ pub enum PeerState {
     /// - The peer left the signaling server
     Disconnected,
 }
+
+/// The kind of ICE candidate one end of a peer connection uses, see [`CandidatePair`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CandidateType {
+    /// The address of a network interface
+    Host,
+    /// The public address of the NAT in front of that end, learned by asking a STUN server
+    ServerReflexive,
+    /// An address learned from a packet the peer sent, before signaling delivered its candidate.
+    /// On the remote end, replaced by the type the peer signaled for that address once it
+    /// arrives, so mostly seen for candidates signaled under an mDNS name.
+    PeerReflexive,
+    /// An address on a TURN server, which relays the traffic
+    Relay,
+}
+
+/// The candidates a peer connection currently runs over, see [`WebRtcSocket::candidate_pair`].
+///
+/// `remote` tells how the peer is reached: directly, through its NAT's public address, or through
+/// a relay. Use `remote` or [`is_relayed`](Self::is_relayed) for decisions. `local` is diagnostic
+/// only, its type for the same path varies by platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct CandidatePair {
+    /// Our end
+    pub local: CandidateType,
+    /// The peer's end
+    pub remote: CandidateType,
+}
+
+impl CandidatePair {
+    /// Whether either end is a TURN relay, so the traffic goes through a TURN server
+    pub fn is_relayed(&self) -> bool {
+        self.local == CandidateType::Relay || self.remote == CandidateType::Relay
+    }
+}
+
+/// The candidates a peer signaled, by address, to put a type on the peer reflexive ones ICE
+/// learns from its packets before the candidate arrives
+pub(crate) type SignaledCandidates = Arc<Mutex<HashMap<(String, u16), CandidateType>>>;
+
+/// Records a signaled candidate from its SDP form, `candidate:... <ip> <port> typ <type> ...`
+pub(crate) fn record_signaled_candidate(candidates: &SignaledCandidates, sdp: &str) {
+    let fields: Vec<&str> = sdp.split_whitespace().collect();
+    let (Some(ip), Some(port), Some(typ)) = (
+        fields.get(4),
+        fields.get(5).and_then(|port| port.parse().ok()),
+        fields.get(7),
+    ) else {
+        return;
+    };
+    let typ = match *typ {
+        "host" => CandidateType::Host,
+        "srflx" => CandidateType::ServerReflexive,
+        "prflx" => CandidateType::PeerReflexive,
+        "relay" => CandidateType::Relay,
+        _ => return,
+    };
+    candidates
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert((ip.to_string(), port), typ);
+}
+
+/// The type the peer signaled for the candidate at this address, if any
+pub(crate) fn signaled_type(
+    candidates: &SignaledCandidates,
+    ip: &str,
+    port: u16,
+) -> Option<CandidateType> {
+    candidates
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(ip.to_string(), port))
+        .copied()
+}
 /// Used to send and receive packets on a given WebRTC channel. Must be created as part of a
 /// [`WebRtcSocket`].
+/// This corresponds to a collection of lower level channels, one for each [`PeerState::Connected`]
+/// peer (identified by their PeerId).
 #[derive(Debug)]
 pub struct WebRtcChannel {
     config: ChannelConfig,
     tx: UnboundedSender<(PeerId, Packet)>,
     rx: UnboundedReceiver<(PeerId, Packet)>,
+    /// Whether `send` has warned about the channel being closed, it only does so once
+    warned_closed: bool,
 }
 
 impl WebRtcChannel {
@@ -332,7 +422,7 @@ impl WebRtcChannel {
     /// Messages are removed from the socket when called.
     pub fn receive(&mut self) -> Vec<(PeerId, Packet)> {
         let mut messages = vec![];
-        while let Ok(Some(x)) = self.rx.try_next() {
+        while let Ok(x) = self.rx.try_recv() {
             messages.push(x);
         }
         messages
@@ -348,10 +438,14 @@ impl WebRtcChannel {
 
     /// Send a packet to the given peer. There is no guarantee of delivery.
     ///
-    /// # Panics
-    /// Panics if the socket future is dropped.
+    /// Once the channel is closed, or the socket has ended, packets are dropped with a warning,
+    /// logged once. See [`WebRtcChannel::try_send`] to find out at the call site, and
+    /// [`WebRtcSocket::try_update_peers`] for when the socket ends.
     pub fn send(&mut self, packet: Packet, peer: PeerId) {
-        self.try_send(packet, peer).expect("Send failed");
+        if self.try_send(packet, peer).is_err() && !self.warned_closed {
+            warn!("dropping packet for {peer}, the channel is closed");
+            self.warned_closed = true;
+        }
     }
 }
 
@@ -400,74 +494,6 @@ impl Sink<(PeerId, Packet)> for WebRtcChannel {
     }
 }
 
-/// A channel which supports reading and writing raw bytes.
-pub struct RawPeerChannel<R, W> {
-    id: Option<PeerId>,
-    remote: PeerId,
-    reader: R,
-    writer: W,
-}
-
-impl<R, W> RawPeerChannel<R, W> {
-    /// Returns the id of this peer.
-    ///
-    /// Also see [`WebRtcSocket::id`].
-    pub fn id(&self) -> Option<PeerId> {
-        self.id
-    }
-
-    /// Returns the id of the remote peer to which this channel is connected.
-    pub fn remote(&self) -> PeerId {
-        self.remote
-    }
-}
-
-impl<R, W> AsyncRead for RawPeerChannel<R, W>
-where
-    Self: Unpin,
-    R: AsyncRead + Unpin,
-{
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut [u8],
-    ) -> Poll<std::io::Result<usize>> {
-        let mut reader = Pin::new(&mut self.get_mut().reader);
-        reader.as_mut().poll_read(cx, buf)
-    }
-}
-
-impl<R, W> AsyncWrite for RawPeerChannel<R, W>
-where
-    Self: Unpin,
-    W: AsyncWrite + Unpin,
-{
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        let mut writer = Pin::new(&mut self.get_mut().writer);
-        writer.as_mut().poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let mut writer = Pin::new(&mut self.get_mut().writer);
-        writer.as_mut().poll_flush(cx)
-    }
-
-    fn poll_close(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let mut writer = Pin::new(&mut self.get_mut().writer);
-        writer.as_mut().poll_close(cx)
-    }
-}
-
 /// Contains a set of [`WebRtcChannel`]s and connection metadata.
 #[derive(Debug)]
 pub struct WebRtcSocket {
@@ -475,6 +501,11 @@ pub struct WebRtcSocket {
     id_rx: futures_channel::oneshot::Receiver<PeerId>,
     peer_state_rx: futures_channel::mpsc::UnboundedReceiver<(PeerId, PeerState)>,
     peers: HashMap<PeerId, PeerState>,
+    candidate_pair_rx: futures_channel::mpsc::UnboundedReceiver<(PeerId, CandidatePair)>,
+    candidate_pairs: HashMap<PeerId, CandidatePair>,
+    /// The channels, in the order specified by the builder.
+    /// These are [`Some`] even before any connection is made: the only transition to [`None`] when
+    /// [`ChannelError::Taken`].
     channels: Vec<Option<WebRtcChannel>>,
 }
 
@@ -562,22 +593,56 @@ impl WebRtcSocket {
     }
 
     /// Similar to [`WebRtcSocket::update_peers`]. Will instead return a Result::Err if the
-    /// socket is closed.
+    /// socket is closed, once every change received before the closure has been returned.
     pub fn try_update_peers(&mut self) -> Result<Vec<(PeerId, PeerState)>, ChannelError> {
         let mut changes = Vec::new();
-        while let Ok(res) = self.peer_state_rx.try_next() {
-            match res {
-                Some((id, state)) => {
+        loop {
+            match self.peer_state_rx.try_recv() {
+                Ok((id, state)) => {
                     let old = self.peers.insert(id, state);
                     if old != Some(state) {
                         changes.push((id, state));
                     }
+                    if state == PeerState::Disconnected {
+                        self.candidate_pairs.remove(&id);
+                    }
                 }
-                None => return Err(ChannelError::Closed),
+                // Report the changes received before the closure first (the last
+                // peer's disconnect often arrives together with it); the next call
+                // reports the closure.
+                Err(TryRecvError::Closed) if changes.is_empty() => {
+                    return Err(ChannelError::Closed);
+                }
+                Err(TryRecvError::Closed) | Err(TryRecvError::Empty) => break,
+            }
+        }
+
+        while let Ok((id, pair)) = self.candidate_pair_rx.try_recv() {
+            if self.peers.get(&id) == Some(&PeerState::Connected) {
+                self.candidate_pairs.insert(id, pair);
             }
         }
 
         Ok(changes)
+    }
+
+    /// Whether a connected peer's traffic goes through a TURN relay, ours or the peer's.
+    ///
+    /// `None` while unknown: for about a second after the peer connected, for the whole
+    /// connection if the platform doesn't expose the pair, and for peers that aren't connected.
+    /// Early values can still change as signaling completes. Refreshed by
+    /// [`WebRtcSocket::update_peers`].
+    pub fn is_relayed(&self, peer: PeerId) -> Option<bool> {
+        self.candidate_pair(peer).map(|pair| pair.is_relayed())
+    }
+
+    /// The ICE candidate types of the pair a connected peer is reached through, for logs and
+    /// diagnostics. For the plain question see [`WebRtcSocket::is_relayed`].
+    ///
+    /// `None` while unknown, see [`WebRtcSocket::is_relayed`]. The pair is polled about once a
+    /// second and refreshed by [`WebRtcSocket::update_peers`].
+    pub fn candidate_pair(&self, peer: PeerId) -> Option<CandidatePair> {
+        self.candidate_pairs.get(&peer).copied()
     }
 
     /// Returns an iterator of the ids of the connected peers.
@@ -646,7 +711,8 @@ impl WebRtcSocket {
         self.get_channel(channel).unwrap()
     }
 
-    /// Gets a mutable reference to the [`WebRtcChannel`] of a given id.
+    /// Gets a mutable reference to the [`WebRtcChannel`] at the specified index.
+    /// The channels are indexed based on the order they were added to the builder.
     ///
     /// ```
     /// use matchbox_socket::*;
@@ -664,11 +730,12 @@ impl WebRtcSocket {
     /// # Panics
     ///
     /// will panic if the channel cannot be found.
-    pub fn channel_mut(&mut self, channel: usize) -> &mut WebRtcChannel {
-        self.get_channel_mut(channel).unwrap()
+    pub fn channel_mut(&mut self, channel_index: usize) -> &mut WebRtcChannel {
+        self.get_channel_mut(channel_index).unwrap()
     }
 
-    /// Gets an immutable reference to the [`WebRtcChannel`] of a given id.
+    /// Gets an immutable reference to the [`WebRtcChannel`] at the specified index.
+    /// The channels are indexed based on the order they were added to the builder.
     ///
     /// Returns an error if the channel was not found.
     ///
@@ -683,15 +750,16 @@ impl WebRtcSocket {
     /// ```
     ///
     /// See also: [`WebRtcSocket::get_channel_mut`], [`WebRtcSocket::take_channel`]
-    pub fn get_channel(&self, channel: usize) -> Result<&WebRtcChannel, ChannelError> {
+    pub fn get_channel(&self, channel_index: usize) -> Result<&WebRtcChannel, ChannelError> {
         self.channels
-            .get(channel)
+            .get(channel_index)
             .ok_or(ChannelError::NotFound)?
             .as_ref()
             .ok_or(ChannelError::Taken)
     }
 
-    /// Gets a mutable reference to the [`WebRtcChannel`] of a given id.
+    /// Gets a mutable reference to the [`WebRtcChannel`] at the specified index.
+    /// The channels are indexed based on the order they were added to the builder.
     ///
     /// Returns an error if the channel was not found.
     ///
@@ -706,15 +774,19 @@ impl WebRtcSocket {
     /// ```
     ///
     /// See also: [`WebRtcSocket::channel`], [`WebRtcSocket::take_channel`]
-    pub fn get_channel_mut(&mut self, channel: usize) -> Result<&mut WebRtcChannel, ChannelError> {
+    pub fn get_channel_mut(
+        &mut self,
+        channel_index: usize,
+    ) -> Result<&mut WebRtcChannel, ChannelError> {
         self.channels
-            .get_mut(channel)
+            .get_mut(channel_index)
             .ok_or(ChannelError::NotFound)?
             .as_mut()
             .ok_or(ChannelError::Taken)
     }
 
-    /// Takes the [`WebRtcChannel`] of a given id.
+    /// Takes the [`WebRtcChannel`] at the specified index.
+    /// The channels are indexed based on the order they were added to the builder.
     ///
     /// ```
     /// use matchbox_socket::*;
@@ -728,58 +800,22 @@ impl WebRtcSocket {
     /// ```
     ///
     /// See also: [`WebRtcSocket::channel`]
-    pub fn take_channel(&mut self, channel: usize) -> Result<WebRtcChannel, ChannelError> {
+    pub fn take_channel(&mut self, channel_index: usize) -> Result<WebRtcChannel, ChannelError> {
         self.channels
-            .get_mut(channel)
+            .get_mut(channel_index)
             .ok_or(ChannelError::NotFound)?
             .take()
             .ok_or(ChannelError::Taken)
     }
 
-    /// Takes the [`WebRtcChannel`] of a given [`PeerId`].
-    pub fn take_channel_by_id(&mut self, id: PeerId) -> Result<WebRtcChannel, ChannelError> {
-        let pos = self
-            .connected_peers()
-            .position(|peer_id| peer_id == id)
-            .ok_or(ChannelError::NotFound)?;
-
-        self.take_channel(pos)
-    }
-
-    /// Converts the [`WebRtcChannel`] of a given [`PeerId`] into a [`RawPeerChannel`].
-    pub fn take_raw_by_id(
-        &mut self,
-        remote: PeerId,
-    ) -> Result<RawPeerChannel<impl AsyncRead + use<>, impl AsyncWrite + use<>>, ChannelError> {
-        let channel = self.take_channel_by_id(remote)?;
-        let id = self.id();
-
-        let (reader, writer) = compat_read_write(remote, channel.rx, channel.tx);
-
-        let peer_channel = RawPeerChannel {
-            id,
-            remote,
-            reader,
-            writer,
-        };
-
-        Ok(peer_channel)
-    }
-
-    /// Returns whether any socket channel is closed
+    /// Returns whether any (non-taken) socket channel is closed.
     pub fn any_channel_closed(&self) -> bool {
-        self.channels
-            .iter()
-            .filter_map(Option::as_ref)
-            .any(|c| c.is_closed())
+        self.channels.iter().flatten().any(|c| c.is_closed())
     }
 
-    /// Returns whether all socket channels are closed
+    /// Returns whether all (non-taken) socket channels are closed.
     pub fn all_channels_closed(&self) -> bool {
-        self.channels
-            .iter()
-            .filter_map(Option::as_ref)
-            .all(|c| c.is_closed())
+        self.channels.iter().flatten().all(|c| c.is_closed())
     }
 }
 
@@ -810,6 +846,7 @@ pub struct MessageLoopChannels {
     pub events_receiver: futures_channel::mpsc::UnboundedReceiver<PeerEvent>,
     pub peer_messages_out_rx: Vec<futures_channel::mpsc::UnboundedReceiver<(PeerId, Packet)>>,
     pub peer_state_tx: futures_channel::mpsc::UnboundedSender<(PeerId, PeerState)>,
+    pub candidate_pair_tx: futures_channel::mpsc::UnboundedSender<(PeerId, CandidatePair)>,
     pub messages_from_peers_tx: Vec<futures_channel::mpsc::UnboundedSender<(PeerId, Packet)>>,
 }
 
@@ -819,26 +856,30 @@ async fn run_socket(
     config: SocketConfig,
     peer_messages_out_rx: Vec<futures_channel::mpsc::UnboundedReceiver<(PeerId, Packet)>>,
     peer_state_tx: futures_channel::mpsc::UnboundedSender<(PeerId, PeerState)>,
+    candidate_pair_tx: futures_channel::mpsc::UnboundedSender<(PeerId, CandidatePair)>,
     messages_from_peers_tx: Vec<futures_channel::mpsc::UnboundedSender<(PeerId, Packet)>>,
 ) -> Result<(), SignalingError> {
     debug!("Starting WebRtcSocket");
 
+    // Connect to the signaling server before anything else: a failure here
+    // means no room was ever joined and no data channel exists, so the error
+    // must still surface to the caller (as `Error::ConnectionFailed` /
+    // `Error::Disconnected` on the message loop future).
+    let signaller = builder
+        .new_signaller(config.attempts, config.room_url)
+        .await?;
+
     let (requests_sender, requests_receiver) = futures_channel::mpsc::unbounded::<PeerRequest>();
     let (events_sender, events_receiver) = futures_channel::mpsc::unbounded::<PeerEvent>();
 
-    let signaling_loop_fut = signaling_loop(
-        builder,
-        config.attempts,
-        config.room_url,
-        requests_receiver,
-        events_sender,
-    );
+    let signaling_loop_fut = signaling_loop(signaller, requests_receiver, events_sender);
 
     let channels = MessageLoopChannels {
         requests_sender,
         events_receiver,
         peer_messages_out_rx,
         peer_state_tx,
+        candidate_pair_tx,
         messages_from_peers_tx,
     };
     let message_loop_fut = message_loop::<UseMessenger>(
@@ -851,16 +892,37 @@ async fn run_socket(
 
     let mut message_loop_done = Box::pin(message_loop_fut.fuse());
     let mut signaling_loop_done = Box::pin(signaling_loop_fut.fuse());
+    // Why the signaling loop ended, kept for when the message loop ends
+    // because of it.
+    let mut signaling_error = None;
     loop {
         select! {
             msgloop = message_loop_done => {
                 match msgloop {
-                    Ok(()) | Err(SignalingError::StreamExhausted) => {
+                    Ok(()) => {
                         debug!("Message loop completed");
                         break Ok(())
                     },
+                    Err(SignalingError::StreamExhausted) => {
+                        // The message loop ended because signaling is gone and
+                        // no peer is left: surface why signaling ended.
+                        let sigloop = if signaling_loop_done.is_terminated() {
+                            signaling_error.take().map_or(Ok(()), Err)
+                        } else {
+                            (&mut signaling_loop_done).await
+                        };
+                        match sigloop {
+                            Ok(()) | Err(SignalingError::StreamExhausted) => {
+                                debug!("Message loop completed");
+                                break Ok(())
+                            },
+                            Err(e) => {
+                                error!("The signaling loop finished with an error and no peer is connected: {e:?}");
+                                break Err(e);
+                            },
+                        }
+                    },
                     Err(e) => {
-                        // TODO: Reconnect X attempts if configured to reconnect.
                         error!("The message loop finished with an error: {e:?}");
                         break Err(e);
                     },
@@ -868,17 +930,24 @@ async fn run_socket(
             }
 
             sigloop = signaling_loop_done => {
+                // A signaling failure after the initial connection is not
+                // fatal while peers are connected: established peer
+                // connections live entirely on WebRTC data channels and do
+                // not involve the signaling server anymore. Keep the message
+                // loop (and with it every peer connection) running; only new
+                // handshakes are impossible until the application rebuilds
+                // the socket. (Reconnecting the websocket would not restore
+                // them either: rooms live in the server's memory.) This arm
+                // selects on a fused future, so once the signaling loop has
+                // ended, the arm stays disabled; the message loop observes
+                // the same event through its events channel closing, and ends
+                // the socket itself once no peer is left, with this error.
                 match sigloop {
-                    Ok(()) => debug!("Signaling loop completed"),
-                    Err(SignalingError::StreamExhausted) => {
-                        debug!("Signaling loop completed");
-                        break Ok(());
-                    },
+                    Ok(()) => info!("Signaling loop completed"),
                     Err(e) => {
-                        // TODO: Reconnect X attempts if configured to reconnect.
-                        error!("The signaling loop finished with an error: {e:?}");
-                        break Err(e);
-                    },
+                        warn!("Signaling loop finished with an error: {e:?}");
+                        signaling_error = Some(e);
+                    }
                 }
             }
 
@@ -887,29 +956,87 @@ async fn run_socket(
     }
 }
 
-fn compat_read_write(
-    remote: PeerId,
-    stream: UnboundedReceiver<(PeerId, Packet)>,
-    sink: UnboundedSender<(PeerId, Packet)>,
-) -> (impl AsyncRead, impl AsyncWrite) {
-    let reader = stream
-        .then(|(_, packet)| ready(Ok::<_, std::io::Error>(packet)))
-        .into_async_read();
-
-    let writer = sink
-        .with(move |packet: Bytes| ready(Ok::<_, SendError>((remote, packet))));
-
-    let writer = writer.sink_map_err(std::io::Error::other);
-    let writer = CopyToBytes::new(writer);
-    let writer = SinkWriter::new(writer);
-    let writer = TokioAsyncWriteCompatExt::compat_write(writer);
-
-    (reader, writer)
-}
-
 #[cfg(test)]
 mod test {
-    use crate::{ChannelConfig, Error, WebRtcSocketBuilder};
+    use super::{Packet, PeerEvent, PeerRequest, SignalingError, SocketConfig, run_socket};
+    use crate::{
+        ChannelConfig, ChannelError, Error, WebRtcSocket, WebRtcSocketBuilder,
+        webrtc_socket::{Signaller, SignallerBuilder},
+    };
+    use futures_channel::mpsc;
+    use matchbox_protocol::PeerId;
+    use std::sync::Arc;
+
+    /// A signaller whose websocket connection dies immediately, simulating a
+    /// signaling server that goes away right after a successful connect.
+    #[derive(Debug)]
+    struct DyingSignaller;
+
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    impl Signaller for DyingSignaller {
+        async fn send(&mut self, _request: PeerRequest) -> Result<(), SignalingError> {
+            Ok(())
+        }
+
+        async fn next_message(&mut self) -> Result<PeerEvent, SignalingError> {
+            Err(SignalingError::UserImplementationError(
+                "websocket died".into(),
+            ))
+        }
+    }
+
+    #[derive(Debug)]
+    struct DyingSignallerBuilder;
+
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    impl SignallerBuilder for DyingSignallerBuilder {
+        async fn new_signaller(
+            &self,
+            _attempts: Option<u16>,
+            _room_url: String,
+        ) -> Result<Box<dyn Signaller>, SignalingError> {
+            Ok(Box::new(DyingSignaller))
+        }
+    }
+
+    /// After a successful initial connect, a signaling loop failure is not
+    /// fatal while peers are connected (their connections live on WebRTC data
+    /// channels). With no peer connected, though, nothing can ever join
+    /// again, so the socket must end and surface the signaling error rather
+    /// than wait forever.
+    #[futures_test::test]
+    async fn signaling_failure_without_peers_ends_the_socket() {
+        let (id_tx, _id_rx) = futures_channel::oneshot::channel();
+        let (_peer_messages_out_tx, peer_messages_out_rx) = mpsc::unbounded::<(PeerId, Packet)>();
+        let (peer_state_tx, _peer_state_rx) = mpsc::unbounded();
+        let (candidate_pair_tx, _candidate_pair_rx) = mpsc::unbounded();
+        let (messages_from_peers_tx, _messages_from_peers_rx) = mpsc::unbounded();
+
+        let config = SocketConfig {
+            room_url: "wss://irrelevant.invalid".into(),
+            ice_server: Default::default(),
+            channels: vec![ChannelConfig::reliable()],
+            attempts: Some(1),
+            keep_alive_interval: None,
+        };
+
+        let result = run_socket(
+            Arc::new(DyingSignallerBuilder),
+            id_tx,
+            config,
+            vec![peer_messages_out_rx],
+            peer_state_tx,
+            candidate_pair_tx,
+            vec![messages_from_peers_tx],
+        )
+        .await;
+        assert!(
+            matches!(result, Err(SignalingError::UserImplementationError(_))),
+            "expected the signaling error, got {result:?}"
+        );
+    }
 
     #[futures_test::test]
     async fn unreachable_server() {
@@ -939,5 +1066,73 @@ mod test {
             result.unwrap_err(),
             Error::ConnectionFailed { .. },
         ));
+    }
+
+    #[test]
+    #[should_panic(expected = "Must have added at least one channel")]
+    fn no_channels() {
+        let (_socket, _fut) = WebRtcSocketBuilder::new("wss://example.invalid").build();
+    }
+
+    #[test]
+    fn builder() {
+        let mut builder = WebRtcSocket::builder("wss://example.invalid");
+        builder = builder.add_reliable_channel();
+        builder = builder.add_unreliable_channel();
+        let (socket, _fut) = builder.build();
+        assert_eq!(socket.channels.len(), 2);
+        // Channels are populated immediately, even before connecting.
+        let config_0 = &socket.channels[0].as_ref().unwrap().config;
+        let config_1 = &socket.channels[1].as_ref().unwrap().config;
+        assert!(config_0.ordered);
+        assert_eq!(config_0.max_retransmits, None);
+        assert!(!config_1.ordered);
+        assert_eq!(config_1.max_retransmits, Some(0));
+    }
+
+    #[test]
+    fn take_channel() {
+        let mut builder = WebRtcSocket::builder("wss://example.invalid");
+        builder = builder.add_reliable_channel();
+        let (mut socket, _fut) = builder.build();
+        assert!(socket.channels[0].is_some());
+
+        assert!(!socket.any_channel_closed());
+        assert!(!socket.all_channels_closed());
+
+        let mut taken = socket.take_channel(0).unwrap();
+
+        assert!(!socket.any_channel_closed());
+        assert!(socket.all_channels_closed());
+
+        assert!(socket.channels[0].is_none());
+        assert!(matches!(
+            socket.take_channel(0).unwrap_err(),
+            ChannelError::Taken,
+        ));
+        assert!(!taken.is_closed());
+        taken.close();
+        assert!(taken.is_closed());
+    }
+
+    #[test]
+    fn closed_channels() {
+        let mut builder = WebRtcSocket::builder("wss://example.invalid");
+        builder = builder.add_reliable_channel();
+        builder = builder.add_reliable_channel();
+        let (mut socket, _fut) = builder.build();
+
+        assert!(!socket.any_channel_closed());
+        assert!(!socket.all_channels_closed());
+
+        socket.get_channel_mut(0).unwrap().close();
+
+        assert!(socket.any_channel_closed());
+        assert!(!socket.all_channels_closed());
+
+        socket.get_channel_mut(1).unwrap().close();
+
+        assert!(socket.any_channel_closed());
+        assert!(socket.all_channels_closed());
     }
 }
