@@ -2,9 +2,16 @@ on:
   push:
     branches:
       - main
+    # Releases: the container job pushes the image for matchbox_server's tag
+    tags:
+      - "matchbox_server-v*"
   pull_request:
 
 name: Code
+
+env:
+  # Faster builds and smaller caches, nothing here reads the debuginfo
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   test-native:
@@ -12,10 +19,18 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            packages: --features signaling
+          # Bevy is slow to build and not platform specific, so only ubuntu tests it
+          - os: windows-latest
+            packages: -p matchbox_socket -p matchbox_signaling -p matchbox_server -p matchbox_protocol
+          - os: macos-latest
+            packages: -p matchbox_socket -p matchbox_signaling -p matchbox_server -p matchbox_protocol
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -26,18 +41,71 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run cargo test
-        run: cargo test --features signaling --all-targets
+        run: cargo test ${{ matrix.packages }} --all-targets
 
       - name: Run cargo doc tests
-        run: cargo test --doc
+        run: cargo test ${{ matrix.packages }} --doc
 
   # Should be upgraded to test when possible
+  test-browser:
+    name: Test Browser
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          target: wasm32-unknown-unknown
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      # Chrome and Firefox come with the runner, wasm-pack fetches their drivers
+      - name: Run browser tests
+        run: cargo test -p matchbox_socket --test browser -- --ignored
+
+      # The NAT tests run the browsers inside network namespaces, see tests/nat.rs. Must come
+      # after the browser tests, which fetch the drivers: the namespaces have no internet.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Run NAT traversal tests with browsers
+        run: cargo test -p matchbox_socket --test nat -- --ignored chrome firefox --test-threads=2
+
+  test-nat:
+    name: Test NAT traversal
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      # The test builds its NATs from network namespaces inside an unprivileged user namespace,
+      # which Ubuntu's AppArmor blocks by default
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Run NAT traversal tests
+        run: cargo test -p matchbox_socket --test nat -- --ignored peers_
+
   check-wasm:
     name: Check Wasm
     runs-on: ubuntu-latest
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -64,7 +132,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -81,13 +149,10 @@ jobs:
 
   lint-native:
     name: Lints native
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -106,7 +171,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -138,14 +203,14 @@ jobs:
       packages: write
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Generate Image Name
         run: echo IMAGE_REPOSITORY=ghcr.io/$(tr '[:upper:]' '[:lower:]' <<< "${{ github.repository }}")/matchbox_server >> $GITHUB_ENV
 
       - name: Log in to GitHub Docker Registry
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
@@ -153,22 +218,23 @@ jobs:
 
       - name: Docker Metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE_REPOSITORY }}
           tags: |
             type=ref,event=tag
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags') }}
+            type=edge,branch=main
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Build Image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: "."
           file: "matchbox_server/Dockerfile"
-          push: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags') }}
+          push: ${{ github.event_name == 'push' }}
           load: ${{ ! (github.event_name == 'push' && startsWith(github.ref, 'refs/tags')) }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

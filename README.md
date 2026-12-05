@@ -17,13 +17,16 @@ The Matchbox project contains:
 
 - [matchbox_socket](https://github.com/johanhelsing/matchbox/tree/main/matchbox_socket): A socket abstraction for Wasm or Native, with:
   - `ggrs`: A feature providing a [ggrs](https://github.com/gschup/ggrs) compatible socket.
+  - `tls12` (default): TLS 1.2 for native `wss://` signaling, for servers or proxies without TLS 1.3. Disable with `default-features = false`.
 - [matchbox_signaling](https://github.com/johanhelsing/matchbox/tree/main/matchbox_signaling): A signaling server library, with ready to use examples
 - [matchbox_server](https://github.com/johanhelsing/matchbox/tree/main/matchbox_server): A ready to use full-mesh signalling server
 - [bevy_matchbox](https://github.com/johanhelsing/matchbox/tree/main/bevy_matchbox): A `matchbox_socket` integration for the [Bevy](https://bevyengine.org/) game engine
 
   | bevy  | bevy_matchbox |
   | ----- | ------------- |
-  | 0.17  | 0.13, main    |
+  | 0.19  | 0.15, main    |
+  | 0.18  | 0.14          |
+  | 0.17  | 0.13          |
   | 0.16  | 0.12          |
   | 0.15  | 0.11          |
   | 0.14  | 0.10          |
@@ -37,8 +40,8 @@ The Matchbox project contains:
 
 - [simple](examples/simple): A simple communication loop using matchbox_socket
 - [bevy_ggrs](examples/bevy_ggrs): An example browser game, using `bevy` and `bevy_ggrs`
-  - Live 2-player demo: <https://helsing.studio/box_game/>
-  - Live 4-player demo: <https://helsing.studio/box_game/?players=4>
+  - Live 2-player demo: <https://johanhelsing.github.io/matchbox/>
+  - Live 4-player demo: <https://johanhelsing.github.io/matchbox/?players=4>
 
 ## How it works
 
@@ -62,6 +65,14 @@ All of this, however, is hidden from rust application code. All you will need to
 
 You can hook into the lifecycle of your socket through the socket's API, such as connection state changes. Similarly, you can send packets to peers using the socket through a simple, non-blocking method.
 
+To check whether a connected peer is reached through a TURN relay (yours or theirs), ask the socket after `update_peers()`. The answer is `None` until known:
+
+```rust,ignore
+if socket.is_relayed(peer) == Some(true) {
+    info!("{peer} is connected through the relay");
+}
+```
+
 ## Showcase
 
 Projects using Matchbox:
@@ -69,7 +80,7 @@ Projects using Matchbox:
 - [NES Bundler](https://github.com/tedsteen/nes-bundler) - Transform your NES game into a single executable targeting your favorite OS!
 - [Cargo Space](https://helsing.studio/cargospace) (in development) - A coop 2D space game about building and flying a ship together
 - [Extreme Bevy](https://helsing.studio/extreme) - Simple 2-player arcade shooter
-- [Matchbox demo](https://helsing.studio/box_game/)
+- [Matchbox demo](https://johanhelsing.github.io/matchbox/)
 - [A Janitors Nightmare](https://gorktheork.itch.io/bevy-jam-1-submission) - 2-player jam game
 - [Lavagna](https://github.com/alepez/lavagna) - collaborative blackboard for online meetings
 
