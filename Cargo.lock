@@ -4595,6 +4595,7 @@ dependencies = [
  "serde-wasm-bindgen",
  "serde_json",
  "thiserror 2.0.17",
+ "tokio",
  "tokio-util",
  "wasm-bindgen",
  "wasm-bindgen-futures",
